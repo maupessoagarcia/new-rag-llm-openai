@@ -63,7 +63,7 @@ python rag_app.py
 1. **PDF Processing**: Extracts text from all PDFs in the directory
 2. **Chunking**: Splits documents into manageable chunks (1000 chars with 200 char overlap)
 3. **Embedding**: Converts chunks to vector embeddings using OpenAI's text-embedding-3-small
-4. **Storage**: Stores embeddings in ChromaDB (local vector database)
+4. **Storage**: Stores embeddings in FAISS (Facebook AI Similarity Search - local vector database)
 5. **Retrieval**: When you ask a question, finds the 5 most relevant chunks
 6. **Generation**: Sends relevant context to GPT-4o-mini to generate an answer
 
@@ -79,14 +79,14 @@ your-directory/
 ├── .gitignore          # Prevents sensitive files from being committed
 ├── README.md           # This file
 ├── your_document.pdf    # Your PDF files
-└── chroma_db/          # Vector database (auto-created, NOT committed)
+└── vector_db/          # FAISS vector database (auto-created, NOT committed)
 ```
 
 ## GitHub Setup
 
 The project is ready for GitHub! The `.gitignore` file ensures:
 - ✅ Your `.env` file (with API key) stays private
-- ✅ The `chroma_db/` folder isn't uploaded
+- ✅ The `vector_db/` folder isn't uploaded
 - ✅ Python cache files are excluded
 
 Just initialize git and push:

@@ -6,8 +6,9 @@ Processes PDFs in the current directory and answers questions based on their con
 
 import os
 import sys
+import pickle
 from pathlib import Path
-from typing import List
+from typing import List, Tuple
 
 # Load environment variables from .env file
 from dotenv import load_dotenv
@@ -15,15 +16,15 @@ from dotenv import load_dotenv
 # PDF processing
 from pypdf import PdfReader
 
-# Vector store and embeddings
-import chromadb
-from chromadb.config import Settings
+# Vector store
+import faiss
+import numpy as np
 
 # OpenAI for embeddings and LLM
 from openai import OpenAI
 
 # Text splitting
-from langchain.text_splitter import RecursiveCharacterTextSplitter
+from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 # Load environment variables
 load_dotenv()
@@ -35,28 +36,57 @@ class RAGApplication:
         self.pdf_directory = Path(pdf_directory)
         self.client = OpenAI()  # Uses OPENAI_API_KEY from environment
         
-        # Initialize ChromaDB with persistent storage
-        self.chroma_client = chromadb.Client(Settings(
-            persist_directory="./chroma_db",
-            anonymized_telemetry=False
-        ))
+        # Paths for persistence
+        self.db_dir = Path("./vector_db")
+        self.db_dir.mkdir(exist_ok=True)
+        self.index_path = self.db_dir / "faiss.index"
+        self.metadata_path = self.db_dir / "metadata.pkl"
         
-        # Get or create collection
-        try:
-            self.collection = self.chroma_client.get_collection("pdf_documents")
-            print("✓ Loaded existing vector database")
-        except:
-            self.collection = self.chroma_client.create_collection(
-                name="pdf_documents",
-                metadata={"hnsw:space": "cosine"}
-            )
-            print("✓ Created new vector database")
+        # Initialize or load FAISS index
+        self.dimension = 1536  # OpenAI embedding dimension for text-embedding-3-small
+        self.index = None
+        self.documents = []
+        self.metadatas = []
+        
+        self._load_or_create_index()
         
         self.text_splitter = RecursiveCharacterTextSplitter(
             chunk_size=1000,
             chunk_overlap=200,
             length_function=len,
         )
+    
+    def _load_or_create_index(self):
+        """Load existing index or create a new one."""
+        if self.index_path.exists() and self.metadata_path.exists():
+            try:
+                self.index = faiss.read_index(str(self.index_path))
+                with open(self.metadata_path, 'rb') as f:
+                    data = pickle.load(f)
+                    self.documents = data['documents']
+                    self.metadatas = data['metadatas']
+                print(f"✓ Loaded existing vector database with {len(self.documents)} chunks")
+            except Exception as e:
+                print(f"⚠ Could not load existing database: {e}")
+                self._create_new_index()
+        else:
+            self._create_new_index()
+    
+    def _create_new_index(self):
+        """Create a new FAISS index."""
+        self.index = faiss.IndexFlatL2(self.dimension)
+        self.documents = []
+        self.metadatas = []
+        print("✓ Created new vector database")
+    
+    def _save_index(self):
+        """Save the FAISS index and metadata."""
+        faiss.write_index(self.index, str(self.index_path))
+        with open(self.metadata_path, 'wb') as f:
+            pickle.dump({
+                'documents': self.documents,
+                'metadatas': self.metadatas
+            }, f)
     
     def extract_text_from_pdf(self, pdf_path: Path) -> str:
         """Extract text from a PDF file."""
@@ -89,22 +119,16 @@ class RAGApplication:
         print(f"\n📚 Found {len(pdf_files)} PDF file(s)")
         
         # Check if already indexed
-        existing_docs = self.collection.get()
-        if existing_docs['ids']:
-            print(f"✓ Database already contains {len(existing_docs['ids'])} chunks")
+        if len(self.documents) > 0:
+            print(f"✓ Database already contains {len(self.documents)} chunks")
             response = input("Do you want to re-index? (y/n): ").strip().lower()
             if response != 'y':
                 return
-            # Clear collection
-            self.chroma_client.delete_collection("pdf_documents")
-            self.collection = self.chroma_client.create_collection(
-                name="pdf_documents",
-                metadata={"hnsw:space": "cosine"}
-            )
+            # Clear index
+            self._create_new_index()
         
         all_chunks = []
         all_metadatas = []
-        all_ids = []
         
         for pdf_file in pdf_files:
             print(f"  Processing: {pdf_file.name}...")
@@ -125,33 +149,52 @@ class RAGApplication:
                     "source": pdf_file.name,
                     "chunk_id": i
                 })
-                all_ids.append(f"{pdf_file.stem}_{i}")
         
         if all_chunks:
             print(f"\n🔄 Generating embeddings for {len(all_chunks)} chunks...")
-            embeddings = [self.get_embedding(chunk) for chunk in all_chunks]
+            
+            # Generate embeddings in batches
+            embeddings = []
+            batch_size = 100
+            for i in range(0, len(all_chunks), batch_size):
+                batch = all_chunks[i:i+batch_size]
+                batch_embeddings = [self.get_embedding(chunk) for chunk in batch]
+                embeddings.extend(batch_embeddings)
+                print(f"  Progress: {min(i+batch_size, len(all_chunks))}/{len(all_chunks)}")
+            
+            # Convert to numpy array
+            embeddings_array = np.array(embeddings).astype('float32')
             
             print("💾 Storing in vector database...")
-            self.collection.add(
-                embeddings=embeddings,
-                documents=all_chunks,
-                metadatas=all_metadatas,
-                ids=all_ids
-            )
+            # Add to FAISS index
+            self.index.add(embeddings_array)
+            self.documents = all_chunks
+            self.metadatas = all_metadatas
+            
+            # Save to disk
+            self._save_index()
+            
             print(f"✓ Successfully indexed {len(all_chunks)} chunks from {len(pdf_files)} PDF(s)\n")
         else:
             print("✗ No content to index\n")
     
-    def retrieve_relevant_chunks(self, query: str, n_results: int = 5) -> tuple:
+    def retrieve_relevant_chunks(self, query: str, n_results: int = 5) -> Tuple[List[str], List[dict]]:
         """Retrieve relevant chunks for a query."""
-        query_embedding = self.get_embedding(query)
+        if len(self.documents) == 0:
+            return [], []
         
-        results = self.collection.query(
-            query_embeddings=[query_embedding],
-            n_results=n_results
-        )
+        # Get query embedding
+        query_embedding = np.array([self.get_embedding(query)]).astype('float32')
         
-        return results['documents'][0], results['metadatas'][0]
+        # Search in FAISS
+        n_results = min(n_results, len(self.documents))
+        distances, indices = self.index.search(query_embedding, n_results)
+        
+        # Get documents and metadata
+        retrieved_docs = [self.documents[i] for i in indices[0]]
+        retrieved_metadata = [self.metadatas[i] for i in indices[0]]
+        
+        return retrieved_docs, retrieved_metadata
     
     def answer_question(self, question: str) -> str:
         """Answer a question using RAG."""
@@ -159,7 +202,7 @@ class RAGApplication:
         documents, metadatas = self.retrieve_relevant_chunks(question)
         
         if not documents:
-            return "I couldn't find any relevant information in the PDFs to answer your question."
+            return "I couldn't find any relevant information in the PDFs to answer your question. Please make sure PDFs are indexed."
         
         # Build context from retrieved documents
         context = "\n\n".join([
